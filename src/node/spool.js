@@ -71,7 +71,9 @@ function prepare(db) {
 }
 
 function mediaState() {
-  return { mode: 'idle', commandId: null, runningUntil: null, ordinal: 0, lastCommand: null };
+  return {
+    mode: 'idle', commandId: null, runningUntil: null, ordinal: 0, lastCommand: null, power: null,
+  };
 }
 
 export class DeviceSpool {

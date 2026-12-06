@@ -3,7 +3,9 @@ import { conflict, digest, identifier, integer, oneOf, requiredKeys } from '../w
 function commandFields(value) {
   requiredKeys(value, [
     'id', 'session', 'generation', 'ordinal', 'action', 'expiresAt', 'attempt',
-  ], ['program', 'durationMs'], 'command');
+  ], [
+    'program', 'durationMs', 'startPowerW', 'startupMaxMs', 'runPowerW',
+  ], 'command');
   const action = oneOf(value.action, 'command.action', ['start', 'stop']);
   const command = {
     id: identifier(value.id, 'command.id'),
@@ -17,6 +19,15 @@ function commandFields(value) {
   if (action === 'start') {
     command.program = identifier(value.program, 'command.program');
     command.durationMs = integer(value.durationMs, 'command.durationMs', 1, 7_200_000);
+    if (value.startPowerW !== undefined) {
+      command.startPowerW = integer(value.startPowerW, 'command.startPowerW', 0, 100_000_000);
+    }
+    if (value.startupMaxMs !== undefined) {
+      command.startupMaxMs = integer(value.startupMaxMs, 'command.startupMaxMs', 100, 600_000);
+    }
+    if (value.runPowerW !== undefined) {
+      command.runPowerW = integer(value.runPowerW, 'command.runPowerW', 0, 100_000_000);
+    }
   } else if (Object.hasOwn(value, 'program') || Object.hasOwn(value, 'durationMs')) {
     conflict('invalid_stop', 'Stop commands cannot carry a program or run duration');
   }
@@ -24,16 +35,30 @@ function commandFields(value) {
 }
 
 function advance(media, clock) {
-  if (media.mode !== 'running' || clock < media.runningUntil) {
-    return false;
+  let playbackExpired = false;
+  if (media.mode === 'running' && clock >= media.runningUntil) {
+    media.mode = 'idle';
+    media.runningUntil = null;
+    playbackExpired = true;
   }
-  media.mode = 'idle';
-  media.runningUntil = null;
-  return true;
+  // The simulated projection startup draws the peak only for the configured
+  // startup window; afterwards the measured phase settles to sustained load.
+  if (media.power?.phase === 'startup' && clock >= media.power.startupUntil) {
+    media.power = {
+      ...media.power,
+      phase: 'steady',
+      watts: media.power.steadyWatts ?? 0,
+    };
+  }
+  return playbackExpired;
 }
 
 function observe(tx, media, clock) {
-  return tx.enqueue('sample', clock, { mode: media.mode, commandId: media.commandId });
+  const data = { mode: media.mode, commandId: media.commandId };
+  if (media.power && media.power.phase) {
+    data.power = { phase: media.power.phase, watts: media.power.watts ?? 0 };
+  }
+  return tx.enqueue('sample', clock, data);
 }
 
 // Replicates logical playback for commissioning. It has no physical actuator driver.
@@ -104,9 +129,18 @@ export class VirtualPlayback {
         if (command.action === 'start') {
           media.mode = 'running';
           media.runningUntil = observedAt + command.durationMs;
+          if (command.startPowerW !== undefined) {
+            media.power = {
+              phase: 'startup',
+              watts: command.startPowerW,
+              startupUntil: observedAt + (command.startupMaxMs ?? 5_000),
+              steadyWatts: command.runPowerW ?? 0,
+            };
+          }
         } else {
           media.mode = 'idle';
           media.runningUntil = null;
+          media.power = { phase: 'idle', watts: 0 };
         }
       }
       media.ordinal = command.ordinal;

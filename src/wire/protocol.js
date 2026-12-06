@@ -9,6 +9,64 @@ export function decodeBatch(value) {
   return list(value.frames, 'batch.frames', 1, MAX_BATCH);
 }
 
+const STARTUP_PHASE_ALIASES = new Set([
+  'startup', 'peak', 'start', 'starting', 'warming', 'warmup', 'warm_up', 'inrush', 'rise',
+]);
+const STEADY_PHASE_ALIASES = new Set([
+  'steady', 'sustained', 'normal', 'running', 'stable', 'on', 'playback', 'continuous',
+]);
+const IDLE_PHASE_ALIASES = new Set(['idle', 'off', 'standby', 'stopped', 'shutdown']);
+
+export function normalizePowerPhase(phase) {
+  if (typeof phase !== 'string' || !phase.trim()) {
+    return null;
+  }
+  const normalized = phase.trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (STARTUP_PHASE_ALIASES.has(normalized)) {
+    return 'startup';
+  }
+  if (STEADY_PHASE_ALIASES.has(normalized)) {
+    return 'steady';
+  }
+  if (IDLE_PHASE_ALIASES.has(normalized)) {
+    return 'idle';
+  }
+  if (normalized.includes('start') || normalized.includes('peak') ||
+      normalized.includes('warm') || normalized.includes('rush') || normalized.includes('inrush')) {
+    return 'startup';
+  }
+  if (normalized.includes('steady') || normalized.includes('run') ||
+      normalized.includes('normal') || normalized.includes('stable') || normalized.includes('sustain')) {
+    return 'steady';
+  }
+  if (normalized.includes('idle') || normalized.includes('standby') || normalized.includes('off')) {
+    return 'idle';
+  }
+  return normalized;
+}
+
+function decodePower(value, path) {
+  let phase;
+  let watts;
+  if (value && typeof value === 'object' && !Array.isArray(value)) {
+    const rawPhase = value.phase ?? value.powerPhase ?? value.stage;
+    phase = normalizePowerPhase(rawPhase);
+    watts = value.watts ?? value.powerW ?? value.powerWatts ?? value.w;
+    if (phase === null && watts === undefined) {
+      invalid(`${path}.power`, 'expected a power phase and measured watts');
+    }
+  } else {
+    invalid(`${path}.power`, 'expected a power phase object');
+  }
+  if (phase === null) {
+    phase = watts !== undefined && Number(watts) > 0 ? 'startup' : 'idle';
+  }
+  if (watts === undefined || watts === null) {
+    watts = 0;
+  }
+  return { phase, watts: integer(watts, `${path}.power.watts`, 0, 100_000_000) };
+}
+
 function observation(value, role) {
   switch (role) {
     case 'guard':
@@ -18,13 +76,23 @@ function observation(value, role) {
       requiredKeys(value, ['count'], [], 'frame.data');
       return { count: integer(value.count, 'frame.data.count', 0, 1_000) };
     case 'controller': {
-      requiredKeys(value, ['mode', 'commandId'], [], 'frame.data');
+      requiredKeys(value, ['mode', 'commandId'],
+        ['power', 'powerW', 'powerWatts', 'powerPhase'], 'frame.data');
       const mode = oneOf(value.mode, 'frame.data.mode', ['idle', 'running', 'fault']);
       const commandId = value.commandId === null ? null : identifier(value.commandId, 'frame.data.commandId');
       if (mode === 'running' && commandId === null) {
         invalid('frame.data.commandId', 'running mode requires command identity');
       }
-      return { mode, commandId };
+      const data = { mode, commandId };
+      if (value.power !== undefined) {
+        data.power = decodePower(value.power, 'frame.data');
+      } else if (value.powerW !== undefined || value.powerWatts !== undefined || value.powerPhase !== undefined) {
+        data.power = decodePower({
+          phase: value.powerPhase,
+          watts: value.powerW ?? value.powerWatts,
+        }, 'frame.data');
+      }
+      return data;
     }
     default:
       invalid('frame.data', 'device role has no observation format');
@@ -78,13 +146,43 @@ export function decodePair(value) {
   };
 }
 
+export const START_DEADLINE_FIELDS = ['latestStartAt', 'deadlineAt', 'startDeadlineAt'];
+export const START_WAIT_FIELDS = ['maxWaitMs', 'waitMs'];
+
 export function decodeStart(value) {
-  requiredKeys(value, ['program', 'guests', 'durationMs'], [], 'start');
-  return {
+  requiredKeys(value, ['program', 'guests', 'durationMs'],
+    [...START_DEADLINE_FIELDS, ...START_WAIT_FIELDS], 'start');
+  const input = {
     program: identifier(value.program, 'start.program'),
     guests: integer(value.guests, 'start.guests', 1, 100),
     durationMs: integer(value.durationMs, 'start.durationMs', 1, 7_200_000),
   };
+  for (const field of START_DEADLINE_FIELDS) {
+    if (value[field] !== undefined) {
+      input.latestStartAt = integer(value[field], `start.${field}`, 0, Number.MAX_SAFE_INTEGER);
+      break;
+    }
+  }
+  for (const field of START_WAIT_FIELDS) {
+    if (value[field] !== undefined) {
+      input.maxWaitMs = integer(value[field], `start.${field}`, 1, 7_200_000);
+      break;
+    }
+  }
+  return input;
+}
+
+// Resolve the operator-supplied latest opening time against the gateway's
+// monotonic logical clock. Absolute fields are epoch milliseconds; relative
+// wait budgets are measured from the request timestamp.
+export function resolveDeadline(input, now) {
+  if (input.latestStartAt !== undefined) {
+    return input.latestStartAt;
+  }
+  if (input.maxWaitMs !== undefined) {
+    return now + input.maxWaitMs;
+  }
+  return null;
 }
 
 export function decodeNote(value, path) {

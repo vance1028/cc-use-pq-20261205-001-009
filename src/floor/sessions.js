@@ -5,6 +5,10 @@ import { hold } from './incidents.js';
 import {
   commandView, confirmsPhysicalState, createCommand, expireCommand, loadCommand,
 } from '../control/outbox.js';
+import {
+  accountJump, commitStartGrant, describeStartup, fairnessGate, resolvePower,
+} from './power.js';
+import { resolveDeadline } from '../wire/protocol.js';
 
 export function loadFloor(tx, zone) {
   return tx.get('zone', zone.id) ?? {
@@ -28,10 +32,11 @@ export function getSession(tx, id) {
   return session;
 }
 
-export function sessionView(tx, session) {
+export function sessionView(tx, session, now = tx.clock(0), zone = null) {
   return {
     ...session,
     command: commandView(loadCommand(tx, session)),
+    startup: describeStartup(tx, zone, session, now),
   };
 }
 
@@ -48,7 +53,7 @@ function transition(tx, session, phase, now, details) {
   });
 }
 
-export function start(tx, zone, state, input, actor, now) {
+export function start(tx, layout, zone, state, input, actor, now) {
   if (input.guests > zone.capacity || input.durationMs > zone.maxRunMs) {
     conflict('session_limits', 'The requested group or duration exceeds this zone limits', {
       maxGuests: zone.capacity, maxRunMs: zone.maxRunMs,
@@ -59,24 +64,80 @@ export function start(tx, zone, state, input, actor, now) {
   if (reasons.length) {
     conflict('admission_blocked', 'The zone is not ready for this group', { reasons });
   }
+  const deadlineAt = resolveDeadline(input, now);
+  if (deadlineAt !== null && deadlineAt < now) {
+    conflict('start_deadline_passed', 'The latest opening time is already in the past', {
+      deadlineAt, now,
+    });
+  }
   const id = tx.allocate('session');
   tx.record('session_requested', now, {
     zone: zone.id, session: id, actor, program: input.program, guests: input.guests, durationMs: input.durationMs,
+    deadlineAt,
     supportingSamples: Object.fromEntries(Object.entries(signals).map(([role, signal]) => [
       role, { generation: signal.generation, seq: signal.sample.seq },
     ])),
   });
+  const circuit = zone.circuit ? layout.circuits.get(zone.circuit) : null;
+  const profile = resolvePower(layout, zone, input.program);
   const session = {
     id, zone: zone.id, ...input, actor,
     requestedAt: now, changedAt: now, startedAt: null, endedAt: null, runDueAt: null,
-    commandId: null, startedBy: null, outcome: null, stop: null,
+    commandId: null, startCommandId: null, startedBy: null, outcome: null, stop: null,
     controllerGeneration: signals.controller.generation,
+    deadlineAt,
+    jumpCount: 0,
+    power: {
+      circuit: circuit?.id ?? null,
+      program: input.program,
+      startPowerW: profile.startPowerW,
+      startupMaxMs: profile.startupMaxMs,
+      runPowerW: profile.runPowerW,
+    },
+    phase: 'waiting',
   };
-  const command = createCommand(tx, zone, session, 'start', signals.controller, state, now);
-  session.commandId = command.id;
+  saveSession(tx, session);
   state.current = id;
-  transition(tx, session, 'starting', now, { actor });
-  return sessionView(tx, session);
+
+  // Zones without a shared circuit keep the immediate issue-and-start path.
+  if (!circuit) {
+    const command = createCommand(tx, zone, session, 'start', signals.controller, state, now);
+    session.commandId = command.id;
+    session.startCommandId = command.id;
+    transition(tx, session, 'starting', now, { actor });
+    return sessionView(tx, session, now, zone);
+  }
+
+  // Shared circuit: the fairness gate protects the longest-waiting head from
+  // endless jumping; then the capacity budget decides whether the window can
+  // be granted right now. Otherwise the group parks in the circuit queue and
+  // the scheduler grants it when committed startup peaks release.
+  const gate = fairnessGate(tx, layout, circuit, now, session);
+  if (!gate.allow) {
+    session.changedAt = now;
+    saveSession(tx, session);
+    tx.record('session_waiting', now, {
+      zone: zone.id, session: id, actor, program: input.program, circuit: circuit.id,
+      reason: gate.reason, head: gate.head, jumpCount: gate.jumpCount, waitMs: gate.waitMs,
+      requiredStartPowerW: profile.startPowerW,
+    });
+    return sessionView(tx, session, now, zone);
+  }
+
+  const granted = commitStartGrant(tx, layout, circuit, zone, state, session, signals, now, actor);
+  if (granted.granted) {
+    accountJump(tx, layout, circuit, now, session);
+    return sessionView(tx, session, now, zone);
+  }
+
+  session.changedAt = now;
+  saveSession(tx, session);
+  tx.record('session_waiting', now, {
+    zone: zone.id, session: id, actor, program: input.program, circuit: circuit.id,
+    reason: granted.reason, usedW: granted.usedW, availableW: granted.availableW,
+    requiredW: granted.requiredW, requiredStartPowerW: profile.startPowerW,
+  });
+  return sessionView(tx, session, now, zone);
 }
 
 function finish(tx, state, session, command, now, outcome, reason) {
@@ -94,6 +155,13 @@ function finish(tx, state, session, command, now, outcome, reason) {
 }
 
 function requireStop(tx, zone, state, session, signals, now, reason, actor = null) {
+  if (session.phase === 'waiting') {
+    // No executable start action was ever issued, so cancelling the queued
+    // group is a pre-delivery cancellation and releases no power commitment.
+    session.stop = { reason, actor, requestedAt: now, priorExpiry: null };
+    finish(tx, state, session, null, now, 'cancelled_before_delivery', reason);
+    return;
+  }
   const previous = loadCommand(tx, session);
   session.stop = { reason, actor, requestedAt: now, priorExpiry: previous.expiresAt };
   if (session.phase === 'starting' && previous.firstDeliveredAt === null) {
@@ -119,7 +187,7 @@ export function requestStop(tx, zone, state, session, now, note, actor) {
     conflict('already_stopping', 'The zone is already waiting for a stop');
   }
   requireStop(tx, zone, state, session, zoneSignals(tx, zone, now), now, note.reason, actor);
-  return sessionView(tx, session);
+  return sessionView(tx, session, now, zone);
 }
 
 function settleStop(tx, zone, state, session, command, signals, now) {
@@ -163,9 +231,12 @@ function stopReason(session, command, signals, state, zone, now) {
     if (now >= command.expiresAt) {
       return 'start_confirmation_timeout';
     }
-  } else if (now >= session.runDueAt) {
+  } else if (session.phase === 'running' &&
+      session.runDueAt !== null && now >= session.runDueAt) {
     return 'scheduled_end';
   }
+  // A waiting (queued) session has no run deadline; the circuit scheduler and
+  // its latest-start deadline own its lifecycle.
   return null;
 }
 
@@ -176,6 +247,16 @@ export function reconcile(tx, zone, state, now) {
     return;
   }
   const session = getSession(tx, state.current);
+  if (session.phase === 'waiting') {
+    // A queued group has no active control command. Transient door/count/
+    // freshness conditions only defer the grant (the scheduler re-evaluates
+    // readiness); site maintenance withdraws the queue, and the circuit
+    // scheduler closes groups past their latest opening time.
+    if (state.maintenance) {
+      requireStop(tx, zone, state, session, signals, now, 'maintenance_enabled');
+    }
+    return;
+  }
   const command = loadCommand(tx, session);
   if (session.phase === 'stopping') {
     settleStop(tx, zone, state, session, command, signals, now);

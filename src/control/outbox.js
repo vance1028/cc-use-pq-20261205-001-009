@@ -81,6 +81,11 @@ export function deliver(tx, zone, operation, device, binding, now) {
   if (command.action === 'start') {
     result.program = command.program;
     result.durationMs = command.durationMs;
+    if (command.startPowerW !== undefined) {
+      result.startPowerW = command.startPowerW;
+      result.startupMaxMs = command.startupMaxMs;
+      result.runPowerW = command.runPowerW;
+    }
   }
   return { command: result, now };
 }

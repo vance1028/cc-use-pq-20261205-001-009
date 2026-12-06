@@ -109,6 +109,11 @@ function handoffFilter(params) {
 const routes = [
   ['GET', /^\/v1\/zones$/, (edge, ctx) => edge.zones(ctx.principal)],
   ['GET', /^\/v1\/zones\/([^/]+)$/, (edge, ctx, id) => edge.zone(ctx.principal, id)],
+  ['GET', /^\/v1\/circuits$/, (edge, ctx) => edge.circuits(ctx.principal)],
+  ['GET', /^\/v1\/circuits\/([^/]+)$/, (edge, ctx, id) => edge.circuit(ctx.principal, id)],
+  ['GET', /^\/v1\/power$/, (edge, ctx) => edge.circuits(ctx.principal)],
+  ['GET', /^\/v1\/power\/circuits$/, (edge, ctx) => edge.circuits(ctx.principal)],
+  ['GET', /^\/v1\/power\/circuits\/([^/]+)$/, (edge, ctx, id) => edge.circuit(ctx.principal, id)],
   ['GET', /^\/v1\/devices\/([^/]+)$/, (edge, ctx, id) => edge.device(ctx.principal, id)],
   ['GET', /^\/v1\/sessions\/([^/]+)$/, (edge, ctx, id) => edge.session(ctx.principal, id)],
   ['GET', /^\/v1\/events$/, (edge, ctx) => edge.events(ctx.principal, eventFilter(ctx.url.searchParams))],

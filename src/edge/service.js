@@ -11,6 +11,7 @@ import { handoffReport, readWindow } from '../floor/handoff.js';
 import {
   getSession, loadFloor, reconcile, requestStop, saveFloor, sessionView, start,
 } from '../floor/sessions.js';
+import { circuitBoard, circuitPowerSummary, pumpCircuit } from '../floor/power.js';
 import { acknowledge, deliver } from '../control/outbox.js';
 
 function requireRole(principal, roles) {
@@ -35,15 +36,18 @@ function getDevice(layout, id) {
   return device;
 }
 
-function zoneResult(tx, zone, now) {
+function zoneResult(tx, layout, zone, now) {
   const state = loadFloor(tx, zone);
+  const circuit = zone.circuit ? layout.circuits.get(zone.circuit) : null;
   return {
     id: zone.id, name: zone.name, capacity: zone.capacity,
     ...displayReadiness(tx, zone, state, now),
+    circuit: zone.circuit ?? null,
+    power: circuit ? circuitPowerSummary(tx, layout, circuit, now) : null,
     maintenance: state.maintenance,
     incident: state.incident,
-    currentSession: state.current ? sessionView(tx, getSession(tx, state.current)) : null,
-    lastSession: state.lastSession ? sessionView(tx, getSession(tx, state.lastSession)) : null,
+    currentSession: state.current ? sessionView(tx, getSession(tx, state.current), now, zone) : null,
+    lastSession: state.lastSession ? sessionView(tx, getSession(tx, state.lastSession), now, zone) : null,
   };
 }
 
@@ -73,6 +77,9 @@ export class ExhibitEdge {
     reconcile(tx, zone, state, now);
     const result = action(state);
     saveFloor(tx, zone, state);
+    if (zone.circuit) {
+      pumpCircuit(tx, this.layout, zone.circuit, now);
+    }
     return result;
   }
 
@@ -162,7 +169,8 @@ export class ExhibitEdge {
     const zone = getZone(this.layout, id);
     const input = decodeStart(body);
     return this.operatorAction(principal, HANDLERS, 'start', id, key, input,
-      (tx, now) => this.editZone(tx, zone, now, state => start(tx, zone, state, input, principal.id, now)));
+      (tx, now) => this.editZone(tx, zone, now, state =>
+        start(tx, this.layout, zone, state, input, principal.id, now)));
   }
 
   end(principal, id, key, body) {
@@ -213,7 +221,9 @@ export class ExhibitEdge {
       return {
         venue: this.layout.venue,
         now,
-        zones: [...this.layout.zones.values()].map(zone => zoneResult(tx, zone, now)),
+        circuits: [...this.layout.circuits.values()].map(circuit =>
+          circuitBoard(tx, this.layout, circuit, now)),
+        zones: [...this.layout.zones.values()].map(zone => zoneResult(tx, this.layout, zone, now)),
       };
     });
   }
@@ -221,7 +231,28 @@ export class ExhibitEdge {
   zone(principal, id) {
     requireRole(principal, STAFF);
     const zone = getZone(this.layout, id);
-    return this.store.read(tx => zoneResult(tx, zone, this.time(tx)));
+    return this.store.read(tx => zoneResult(tx, this.layout, zone, this.time(tx)));
+  }
+
+  circuits(principal) {
+    requireRole(principal, STAFF);
+    return this.store.read(tx => {
+      const now = this.time(tx);
+      return {
+        now,
+        circuits: [...this.layout.circuits.values()].map(circuit =>
+          circuitBoard(tx, this.layout, circuit, now)),
+      };
+    });
+  }
+
+  circuit(principal, id) {
+    requireRole(principal, STAFF);
+    const circuit = this.layout.circuits.get(id);
+    if (!circuit) {
+      absent('circuit', id);
+    }
+    return this.store.read(tx => circuitBoard(tx, this.layout, circuit, this.time(tx)));
   }
 
   device(principal, id) {
@@ -235,7 +266,11 @@ export class ExhibitEdge {
 
   session(principal, id) {
     requireRole(principal, STAFF);
-    return this.store.read(tx => sessionView(tx, getSession(tx, id)));
+    return this.store.read(tx => {
+      const session = getSession(tx, id);
+      const zone = this.layout.zones.get(session.zone) ?? null;
+      return sessionView(tx, session, this.time(tx), zone);
+    });
   }
 
   events(principal, filter) {

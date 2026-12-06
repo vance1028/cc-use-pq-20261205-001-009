@@ -9,6 +9,7 @@
     "start": "node src/edge/main.js",
     "test": "node --test",
     "build": "node src/edge/check.js",
-    "acceptance": "node scripts/acceptance.js"
+    "acceptance": "node scripts/acceptance.js",
+    "acceptance:power": "node scripts/acceptance-power.js"
   }
 }

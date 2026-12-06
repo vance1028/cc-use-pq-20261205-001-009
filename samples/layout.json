@@ -2,6 +2,32 @@
   "venue": "巡展体验站",
   "futureSkewMs": 40,
   "historyMs": 90000,
+  "circuits": [
+    {
+      "id": "tour-loop",
+      "name": "临时展区共享回路",
+      "capacityW": 5000,
+      "baseLoadW": 0,
+      "fairnessMs": 10000,
+      "maxJumpCount": 2
+    }
+  ],
+  "programs": [
+    {
+      "id": "coral",
+      "name": "海底珊瑚投影段",
+      "startPowerW": 1200,
+      "startupMaxMs": 6000,
+      "runPowerW": 120
+    },
+    {
+      "id": "village-lantern",
+      "name": "数字村落灯笼投影段",
+      "startPowerW": 800,
+      "startupMaxMs": 4000,
+      "runPowerW": 90
+    }
+  ],
   "zones": [
     {
       "id": "reef",
@@ -13,6 +39,7 @@
       "retryMs": 250,
       "maxRunMs": 1800000,
       "requiresEmptyMaintenanceRelease": true,
+      "circuit": "tour-loop",
       "devices": [
         { "id": "reef-panel", "role": "controller" },
         { "id": "reef-count", "role": "occupancy" },
@@ -29,6 +56,7 @@
       "retryMs": 300,
       "maxRunMs": 900000,
       "requiresEmptyMaintenanceRelease": false,
+      "circuit": "tour-loop",
       "devices": [
         { "id": "village-panel", "role": "controller" },
         { "id": "village-count", "role": "occupancy" },
